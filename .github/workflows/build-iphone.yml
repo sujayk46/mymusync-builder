@@ -1,0 +1,95 @@
+name: Build iPhone app
+
+# Manual only. The app's source lives in a private repository and is read with a read-only key during the build.
+# The finished app file is encrypted before it is uploaded, so only its owner can open it.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch of the private source to build'
+        default: ios
+      runner:
+        description: 'Which Mac'
+        type: choice
+        default: macos-26-intel
+        options: [macos-26-intel, macos-15]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: sujayk46/mymusync
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 25
+          cache: npm
+
+      - name: Get Python for iOS
+        run: bash modules/mymusic-native/ios/add-python.sh fetch
+
+      - name: Try the downloader bridge
+        run: |
+          cd modules/mymusic-native/ios
+          PYTHONPATH=app_packages python3 - <<'PY'
+          import json, bridge, sys
+          reply = json.loads(bridge.call('run', json.dumps({'id': 't', 'url': 'ytsearch1:Kevin MacLeod Pixelland',
+                                                             'args': ['--flat-playlist', '-J', '--no-warnings']})))
+          assert reply['ok'] and '"entries"' in reply['out'], 'downloader check failed'
+          assert json.loads(bridge.call('version', '{}'))['ok']
+          sys.__stdout__.write('bridge ok\n')
+          PY
+
+      - run: npm ci
+      - name: Check the iPhone module will be included
+        run: npx expo-modules-autolinking resolve -p apple --json | grep -q MyMusicNative
+      - name: Create the iOS project
+        run: npx expo prebuild -p ios --no-install && cd ios && pod install
+
+      - name: Find the app name
+        run: |
+          cd ios
+          WS=$(ls -d *.xcworkspace | head -1)
+          echo "APPNAME=${WS%.xcworkspace}" >> "$GITHUB_ENV"
+
+      - name: Build for iPhone
+        run: |
+          set -o pipefail
+          cd ios
+          xcodebuild -workspace "$APPNAME.xcworkspace" -scheme "$APPNAME" -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath build ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build > xcodebuild.log 2>&1 \
+            || { grep -E "error:|BUILD FAILED" xcodebuild.log | head -40; exit 1; }
+
+      - name: Pack the app
+        run: |
+          APP=ios/build/Build/Products/Release-iphoneos/$APPNAME.app
+          grep -aq PythonBridge "$APP/$APPNAME" || { echo "The iPhone native part is missing from the app"; exit 1; }
+          bash modules/mymusic-native/ios/add-python.sh add "$APP" iphoneos
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry "$APPNAME.ipa" Payload
+
+      - name: Lock the app file
+        env:
+          IPA_PASSPHRASE: ${{ secrets.IPA_PASSPHRASE }}
+        run: |
+          OPENSSL="$(brew --prefix openssl@3 2>/dev/null)/bin/openssl"
+          [ -x "$OPENSSL" ] || OPENSSL=openssl
+          "$OPENSSL" enc -aes-256-cbc -pbkdf2 -salt -in "out/$APPNAME.ipa" -out "out/$APPNAME.ipa.enc" -pass env:IPA_PASSPHRASE
+          rm -f "out/$APPNAME.ipa"
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-locked
+          path: out/*.enc
+          retention-days: 3
