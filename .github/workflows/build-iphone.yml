@@ -67,7 +67,7 @@ jobs:
           xcodebuild -workspace "$APPNAME.xcworkspace" -scheme "$APPNAME" -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' -derivedDataPath build ARCHS=arm64 \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build > xcodebuild.log 2>&1 \
-            || { grep -E "error:|BUILD FAILED" xcodebuild.log | head -40; exit 1; }
+            || { grep -E "^(ld|clang): error|Undefined symbols|duplicate symbol|^ld: |[^A-Za-z]error: |BUILD FAILED" xcodebuild.log | sort -u | head -30; exit 1; }
 
       - name: Pack the app
         run: |
@@ -77,6 +77,23 @@ jobs:
           mkdir -p out/Payload
           cp -R "$APP" out/Payload/
           cd out && zip -qry "$APPNAME.ipa" Payload
+
+      - name: Lock the build log
+        if: ${{ always() }}
+        env:
+          IPA_PASSPHRASE: ${{ secrets.IPA_PASSPHRASE }}
+        run: |
+          OPENSSL="$(brew --prefix openssl@3 2>/dev/null)/bin/openssl"
+          [ -x "$OPENSSL" ] || OPENSSL=openssl
+          mkdir -p logs
+          [ -f ios/xcodebuild.log ] && "$OPENSSL" enc -aes-256-cbc -pbkdf2 -salt -in ios/xcodebuild.log -out logs/xcodebuild.log.enc -pass env:IPA_PASSPHRASE || true
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: build-log-locked
+          path: logs/*.enc
+          retention-days: 2
+          if-no-files-found: ignore
 
       - name: Lock the app file
         env:
